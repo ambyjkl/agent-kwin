@@ -1688,10 +1688,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::eis::Role;
+    use crate::input::tests::{Event, FakeClient, setup as input_setup};
     use crate::kwin::RelatedWindow;
     use crate::kwin::fake::{Answer, FakeKWin, record};
-    use crate::models::{ElementPoint, WindowKind};
+    use crate::models::{ElementPoint, ImageMapping, WindowKind};
     use crate::schema::parse_call;
+    use crate::screenshot::fake::{FakeScreen, Shot};
+    use crate::topology::{OutputGeometry, WorkspaceTopology};
 
     const WINDOW_ID: &str = "{k1}";
     const D1: &str = "11111111-1111-1111-1111-111111111111";
@@ -2037,14 +2041,7 @@ mod tests {
 
     /// An engine in a live session on the bus of `kwin`.
     fn connected(kwin: &FakeKWin) -> Engine {
-        let mut engine = Engine::new(0).unwrap();
-        engine.session = Some(Session::connect_live(
-            kwin.address().to_owned(),
-            "wayland-unused".to_owned(),
-            PathBuf::from("/nonexistent"),
-            Retention::default(),
-        ));
-        engine
+        Engine::in_live_session(kwin.address())
     }
 
     fn place(kwin: &FakeKWin, arguments: serde_json::Value) -> Result<WindowPlaceResult> {
@@ -2078,6 +2075,7 @@ mod tests {
                 "windowFound": true, "desktopFound": true, "current": D1, "before": [D1],
                 "beforeOnAllDesktops": false
             })),
+            "desktops" if matches!(readback(), Answer::Fail(_)) => Answer::Fail("gone"),
             "desktops" => Answer::Report(json!({
                 "desktops": [{"id": D1, "name": "Desktop 1", "current": true},
                              {"id": D2, "name": "Desktop 2", "current": false}],
@@ -2127,6 +2125,7 @@ mod tests {
         assert_eq!(result.applied, PlaceApplied { frame: Some(false), desktop: Some(false) });
         assert_eq!(result.pending, ["y"]);
         assert_eq!(result.requested_desktop.as_deref(), Some(D2));
+        assert_eq!(result.current_desktop_after, None);
         assert_eq!(result.before.desktops, [D1]);
 
         // The window vanished: that is an observation, not a failure to observe.
@@ -2300,5 +2299,625 @@ mod tests {
         assert_eq!(effective_consent(true, Accepted), Accepted);
         assert_eq!(effective_consent(true, Declined), Declined);
         assert_eq!(effective_consent(false, NotRequired), NotRequired);
+    }
+
+    // -- Input --
+
+    /// An engine whose input goes to a recording client. Nothing asks the KWin of its session.
+    struct WithInput {
+        engine: Engine,
+        client: FakeClient,
+        _kwin: FakeKWin,
+    }
+
+    impl WithInput {
+        fn new() -> Self {
+            let kwin = FakeKWin::start(|_| Answer::Fail("not asked"));
+            let mut engine = connected(&kwin);
+            let (input, client) = input_setup();
+            engine.input = Some(input);
+            Self { engine, client, _kwin: kwin }
+        }
+
+        fn call(&mut self, tool: &str, arguments: serde_json::Value) -> Result<ToolResult> {
+            let call = parse_call(tool, arguments.as_object().unwrap())?;
+            self.engine.execute(call, CloseConsent::NotRequired)
+        }
+
+        /// The structured result, the text, and what was sent.
+        fn done(
+            &mut self,
+            tool: &str,
+            arguments: serde_json::Value,
+        ) -> (serde_json::Value, String, Vec<Event>) {
+            let result = self.call(tool, arguments).unwrap();
+            (result.structured(), result.render(), self.client.take())
+        }
+
+        fn hold_left_and_shift(&mut self) {
+            let target = json!({"x": 10, "y": 10});
+            self.call("pointer_hold", json!({"phase": "press", "target": target})).unwrap();
+            self.call("keyboard_hold", json!({"phase": "press", "keys": "shift"})).unwrap();
+            self.client.take();
+        }
+    }
+
+    #[test]
+    fn every_input_result_reports_what_is_held() {
+        let a = json!({"x": 10, "y": 10});
+        let b = json!({"x": 50, "y": 60});
+        let held = json!({"buttons": ["left"], "keys": ["shift"]});
+        let mut session = WithInput::new();
+        session.hold_left_and_shift();
+        for (tool, arguments) in [
+            ("pointer_click", json!({"target": b, "button": "right"})),
+            ("pointer_scroll", json!({"target": b, "delta": 1})),
+            ("pointer_drag", json!({"from": a, "to": b, "button": "right"})),
+            ("pointer_hold", json!({"phase": "move", "target": b})),
+            ("keyboard_press", json!({"keys": "a"})),
+            ("keyboard_type", json!({"text": "a"})),
+            ("keyboard_hold", json!({"phase": "press", "keys": "shift"})),
+            ("touch_tap", json!({"target": b})),
+            ("touch_swipe", json!({"from": a, "to": b, "duration_ms": 0})),
+            ("touch_pinch", json!({"center": b, "start_distance": 20, "end_distance": 9})),
+        ] {
+            let (result, text, _) = session.done(tool, arguments);
+            assert_eq!((&result["tool"], &result["held"]), (&json!(tool), &held), "{tool}");
+            assert!(text.contains("\nStill held: left, shift"), "{tool}: {text}");
+            // Only a gesture that moves the pointer drags what is held.
+            let moves = ["pointer_click", "pointer_scroll", "pointer_drag"].contains(&tool);
+            let warnings = if moves { json!(["moved while left was held"]) } else { json!([]) };
+            assert_eq!(result["warnings"], warnings, "{tool}");
+        }
+        let (info, text, sent) = session.done("session_info", json!({}));
+        assert_eq!(info["held"], held);
+        assert!(text.ends_with("\nStill held: left, shift"), "{text}");
+        assert!(sent.is_empty());
+
+        for (tool, arguments, held) in [
+            ("pointer_hold", json!({"phase": "release", "target": b}), json!(["shift"])),
+            ("keyboard_hold", json!({"phase": "release", "keys": "shift"}), json!([])),
+        ] {
+            let (result, _, _) = session.done(tool, arguments);
+            assert_eq!(result["held"], json!({"buttons": [], "keys": held}));
+            assert_eq!(result["changed"], json!(true));
+        }
+    }
+
+    #[test]
+    fn refused_input_sends_nothing_and_leaves_the_holds() {
+        let p = json!({"x": 1, "y": 2});
+        let left = "left is held by pointer_hold; release it first.";
+        let shift = "shift is held by keyboard_hold; release it first.";
+        let cases = [
+            ("pointer_move", json!({"target": p}), "pointer_move refused: left is held"),
+            ("pointer_click", json!({"target": p}), left),
+            ("pointer_drag", json!({"from": p, "to": p}), left),
+            ("pointer_click", json!({"target": p, "button": "right", "modifiers": "shift"}), shift),
+            (
+                "pointer_drag",
+                json!({"from": p, "to": p, "button": "right", "modifiers": "ctrl+shift"}),
+                shift,
+            ),
+            ("keyboard_press", json!({"keys": "ctrl+shift+c"}), shift),
+            ("keyboard_type", json!({"text": "aA!"}), shift),
+            (
+                "pointer_hold",
+                json!({"phase": "move", "target": p, "button": "right"}),
+                "refused: right is not held.",
+            ),
+            ("pointer_click", json!({"target": {"ref": "e9.9"}}), "Stale ref e9.9"),
+            ("pointer_click", json!({"target": p, "button": "back"}), "button\n"),
+            ("pointer_click", json!({"target": p, "count": 4}), "count\n"),
+            ("pointer_click", json!({"target": p, "modifiers": "ctrl+"}), "Unknown modifier: ''"),
+            (
+                "pointer_drag",
+                json!({"from": p, "to": p, "modifiers": "hyper"}),
+                "Unknown modifier: 'hyper'",
+            ),
+            ("pointer_scroll", json!({"target": p, "delta": 559_241}), "delta 559241 is too large"),
+            ("keyboard_press", json!({"keys": "ctrl+nokey"}), "Unknown key: ctrl+nokey"),
+            (
+                "keyboard_hold",
+                json!({"phase": "press", "keys": "ctrl+nokey"}),
+                "Unknown key: ctrl+nokey",
+            ),
+            (
+                "keyboard_hold",
+                json!({"phase": "release", "keys": "shift+nokey"}),
+                "Unknown key: shift+nokey",
+            ),
+            (
+                "keyboard_type",
+                json!({"text": "a\rb€"}),
+                "keyboard_type cannot type '\\r', '€'.\nRetry with method=\"unicode\".",
+            ),
+            ("keyboard_type", json!({"text": "a\0b"}), "keyboard_type cannot type '\\x00'."),
+            (
+                "keyboard_type",
+                json!({"text": "a\0b", "method": "unicode"}),
+                "text must not contain NUL characters",
+            ),
+            ("touch_swipe", json!({"from": p, "to": p, "fingers": 17}), "fingers must be at most"),
+        ];
+        let mut session = WithInput::new();
+        session.hold_left_and_shift();
+        for (tool, arguments, expected) in cases {
+            let context = format!("{tool} {arguments}");
+            let error = session.call(tool, arguments).unwrap_err().to_string();
+            assert!(error.contains(expected), "{context}: {error}");
+            assert!(session.client.take().is_empty(), "{context}");
+        }
+        let held = session.engine.held();
+        assert_eq!((held.buttons, held.keys), (vec!["left".to_owned()], vec!["shift".to_owned()]));
+    }
+
+    #[test]
+    fn a_held_key_does_not_keep_the_pointer_from_moving() {
+        let mut session = WithInput::new();
+        session.call("keyboard_hold", json!({"phase": "press", "keys": "?"})).unwrap();
+        session.client.take();
+        let (_, text, sent) = session.done("pointer_move", json!({"target": {"x": 7, "y": 9}}));
+        assert_eq!(text, "Mouse moved to (7, 9)\nStill held: shift, /");
+        assert_eq!(sent, [Event::Motion(6.0, 9.0), Event::Motion(7.0, 9.0)]);
+    }
+
+    #[test]
+    fn a_hold_says_whether_it_changed_anything() {
+        let mut session = WithInput::new();
+        let target = json!({"x": 1, "y": 2});
+        for (tool, control) in
+            [("pointer_hold", json!({"target": target})), ("keyboard_hold", json!({"keys": "a"}))]
+        {
+            for (phase, changed) in
+                [("press", true), ("press", false), ("release", true), ("release", false)]
+            {
+                let mut arguments = control.clone();
+                arguments["phase"] = json!(phase);
+                let (result, text, _) = session.done(tool, arguments);
+                assert_eq!(result["changed"], json!(changed), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_steps_are_at_least_one_and_reported() {
+        let target = json!({"x": 300, "y": 200});
+        let mut session = WithInput::new();
+        for steps in [0, -4] {
+            let arguments = json!({"target": target, "delta": 1, "steps": steps});
+            let (result, _, sent) = session.done("pointer_scroll", arguments);
+            assert_eq!(result["steps"], json!(1));
+            assert_eq!(sent[2..], [Event::Scroll(0.0, 15.0), Event::ScrollStop]);
+        }
+        let arguments =
+            json!({"target": target, "delta": -2, "axis": "horizontal", "unit": "detent"});
+        let (_, _, sent) = session.done("pointer_scroll", arguments);
+        assert_eq!(sent[2..], [Event::ScrollDiscrete(-240, 0), Event::ScrollStop]);
+    }
+
+    #[test]
+    fn empty_text_presses_nothing() {
+        let mut session = WithInput::new();
+        for method in ["keys", "unicode"] {
+            let (result, _, sent) =
+                session.done("keyboard_type", json!({"text": "", "method": method}));
+            assert_eq!((&result["chars"], &result["echo"]), (&json!(0), &json!("''")));
+            assert!(sent.is_empty(), "{method}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_lost_input_connection_is_reported_by_info_and_by_stop() {
+        let mut session = WithInput::new();
+        session.hold_left_and_shift();
+        let (info, _, _) = session.done("session_info", json!({}));
+        assert_eq!(info["session"]["input_backend"], json!("eis"));
+
+        session.client.state().disconnected = true;
+        let (info, _, _) = session.done("session_info", json!({}));
+        assert_eq!(info["warnings"], json!([EIS_DISCONNECTED_WARNING]));
+        assert_eq!(info["held"], json!({"buttons": [], "keys": []}));
+        assert_eq!(info["session"]["input_backend"], json!(null));
+
+        let (stopped, _, _) = session.done("session_stop", json!({}));
+        assert_eq!(stopped["warnings"], json!([EIS_DISCONNECTED_WARNING]));
+        assert_eq!(stopped["released"], json!({"buttons": [], "keys": []}));
+    }
+
+    #[test]
+    fn a_replaced_device_is_reported_and_nothing_is_sent() {
+        let mut session = WithInput::new();
+        session.hold_left_and_shift();
+        session.client.state().lost_roles = vec![Role::Pointer];
+        let warning = "KWin replaced the EIS pointer device: held left stays pressed";
+        for warnings in [json!([warning]), json!([])] {
+            let (info, _, sent) = session.done("session_info", json!({}));
+            assert_eq!(info["warnings"], warnings);
+            assert_eq!(info["held"], json!({"buttons": ["left"], "keys": ["shift"]}));
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stop_releases_what_is_held_and_gives_apps_time_to_handle_it() {
+        let mut session = WithInput::new();
+        session.hold_left_and_shift();
+        let (stopped, _, sent) = session.done("session_stop", json!({}));
+        assert_eq!(stopped["released"], json!({"buttons": ["left"], "keys": ["shift"]}));
+        assert_eq!(sent, [Event::Key(42, false), Event::Button(0x110, false)]);
+        // GTK 3 crashes when the accessibility client leaves while it handles a key.
+        let closed = session.client.state().closed.expect("the connection is closed");
+        assert!(closed.elapsed() >= INPUT_SETTLE, "{:?}", closed.elapsed());
+    }
+
+    // -- window_focus and window_close --
+
+    impl Engine {
+        /// An engine in a live session on this bus, without input and without a compositor.
+        pub(crate) fn in_live_session(dbus_address: &str) -> Self {
+            let mut engine = Self::new(0).unwrap();
+            engine.session = Some(Session::connect_live(
+                dbus_address.to_owned(),
+                "/nonexistent/wayland-unused".to_owned(),
+                PathBuf::from("/nonexistent"),
+                Retention::default(),
+            ));
+            engine
+        }
+    }
+
+    #[test]
+    fn every_window_mutator_refuses_an_empty_selector_before_the_session() {
+        for (tool, rest) in [
+            ("window_focus", json!({})),
+            ("window_close", json!({})),
+            ("window_place", json!({"desktop": D2})),
+        ] {
+            for selector in [json!({}), json!({"id": null, "app_id": null}), json!({"caption": ""})]
+            {
+                let mut arguments = rest.clone();
+                arguments["window"] = selector;
+                let error = invalid(execute(tool, arguments));
+                assert!(error.starts_with("window needs at least one non-empty field"), "{error}");
+            }
+        }
+    }
+
+    fn focus(kwin: &FakeKWin, selector: serde_json::Value) -> Result<WindowFocusResult> {
+        let arguments = json!({"window": selector});
+        let call = parse_call("window_focus", arguments.as_object().unwrap()).unwrap();
+        match connected(kwin).execute(call, CloseConsent::NotRequired)? {
+            ToolResult::WindowFocusResult(result) => Ok(result),
+            _ => panic!("not a focus result"),
+        }
+    }
+
+    /// Knows KCalc until it is activated, then gives `readback`.
+    fn focusing(readback: impl Fn() -> Answer + Send + 'static) -> FakeKWin {
+        let mut activated = false;
+        FakeKWin::start(move |script| match script {
+            "windows" if activated => readback(),
+            "windows" => Answer::Report(json!([kcalc([100, 100, 400, 300], D1)])),
+            "activate" => {
+                activated = true;
+                Answer::Report(json!({"found": true}))
+            }
+            other => panic!("unexpected script {other}"),
+        })
+    }
+
+    #[test]
+    fn a_focus_reports_what_is_read_back() {
+        let selector = json!({"app_id": "kcalc"});
+        let kwin = focusing(|| {
+            let active = json!({"resourceClass": "org.kde.kcalc", "active": true});
+            Answer::Report(json!([record("{other}", json!({})), record(WINDOW_ID, active)]))
+        });
+        let result = focus(&kwin, selector.clone()).unwrap();
+        assert_eq!((result.window_id.as_str(), result.observation_error), (WINDOW_ID, None));
+        let window = result.window.unwrap();
+        assert_eq!((window.id.as_str(), window.active), (WINDOW_ID, true));
+        assert_eq!(kwin.scripts(), ["windows", "activate", "windows"]);
+        assert!(kwin.sources("activate")[0].contains(&format!("var target = \"{WINDOW_ID}\";")));
+
+        // The window closed itself when it got the focus.
+        let result = focus(&focusing(|| Answer::Report(json!([]))), selector.clone()).unwrap();
+        assert_eq!((result.window, result.observation_error), (None, None));
+
+        let result = focus(&focusing(|| Answer::Fail("gone")), selector).unwrap();
+        assert_eq!(result.window, None);
+        assert!(result.observation_error.unwrap().contains("gone"));
+    }
+
+    #[test]
+    fn a_focus_without_exactly_one_window_activates_nothing() {
+        let kwin = FakeKWin::start(|_| {
+            let twin = record("{k2}", json!({"resourceClass": "org.kde.kcalc", "popup": true}));
+            Answer::Report(json!([kcalc([100, 100, 400, 300], D1), twin]))
+        });
+        let error = invalid(focus(&kwin, json!({"app_id": "kcalc"})));
+        assert!(error.starts_with("2 windows match {app_id='kcalc'}: "), "{error}");
+        let error = invalid(focus(&kwin, json!({"app_id": "nope"})));
+        assert_eq!(error, "No window matches {app_id='nope'}.\nList windows with window_list.");
+        assert_eq!(kwin.scripts(), ["windows", "windows"]);
+    }
+
+    #[test]
+    fn a_failed_window_query_names_the_cause() {
+        let kwin = FakeKWin::start(|_| Answer::Fail("no scripting"));
+        for tool in ["window_list", "window_focus", "window_close"] {
+            let arguments = match tool {
+                "window_list" => json!({}),
+                _ => json!({"window": {"id": WINDOW_ID}}),
+            };
+            let call = parse_call(tool, arguments.as_object().unwrap()).unwrap();
+            let error = runtime(connected(&kwin).execute(call, CloseConsent::Accepted));
+            assert!(error.starts_with("Window list unavailable: "), "{tool}: {error}");
+            assert!(error.contains("no scripting"), "{tool}: {error}");
+        }
+    }
+
+    fn close(
+        kwin: &FakeKWin,
+        selector: serde_json::Value,
+        consent: CloseConsent,
+    ) -> Result<WindowCloseResult> {
+        let arguments = json!({"window": selector});
+        let call = parse_call("window_close", arguments.as_object().unwrap()).unwrap();
+        match connected(kwin).execute(call, consent)? {
+            ToolResult::WindowCloseResult(result) => Ok(result),
+            _ => panic!("not a close result"),
+        }
+    }
+
+    /// Lists KCalc and a panel that cannot be closed; answers a close request with `reply`.
+    fn closing(reply: serde_json::Value) -> FakeKWin {
+        FakeKWin::start(move |script| match script {
+            "windows" => Answer::Report(json!([
+                kcalc([100, 100, 400, 300], D1),
+                record("{panel}", json!({"dock": true, "closeable": false})),
+            ])),
+            "close" => Answer::Report(reply.clone()),
+            other => panic!("unexpected script {other}"),
+        })
+    }
+
+    #[test]
+    fn a_live_close_is_requested_only_with_consent() {
+        let selector = json!({"id": WINDOW_ID});
+        let reply = json!({"found": true, "closeable": true, "app": "kcalc", "caption": "new"});
+        let kwin = closing(reply);
+        let result = close(&kwin, selector.clone(), CloseConsent::Accepted).unwrap();
+        assert_eq!((result.requested, result.refusal), (true, None));
+        assert_eq!(result.consent, Some(CloseConsent::Accepted));
+        // As KWin named the window when it was asked to close.
+        assert_eq!(result.caption.as_deref(), Some("new"));
+        assert_eq!(kwin.scripts(), ["windows", "close"]);
+        assert!(kwin.sources("close")[0].contains(&format!("var target = \"{WINDOW_ID}\";")));
+
+        for (given, reported) in [
+            (CloseConsent::NotRequired, CloseConsent::Unsupported),
+            (CloseConsent::Unsupported, CloseConsent::Unsupported),
+            (CloseConsent::Declined, CloseConsent::Declined),
+            (CloseConsent::Cancelled, CloseConsent::Cancelled),
+            (CloseConsent::NotConfirmed, CloseConsent::NotConfirmed),
+        ] {
+            let kwin = closing(json!(null));
+            let result = close(&kwin, selector.clone(), given).unwrap();
+            assert_eq!((result.requested, result.consent), (false, Some(reported)));
+            assert_eq!(result.refusal, Some(CloseRefusal::NoConsent));
+            assert_eq!(kwin.scripts(), ["windows"]);
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_closed_is_a_refusal() {
+        let outcome = |kwin: &FakeKWin, id: &str| {
+            let result = close(kwin, json!({"id": id}), CloseConsent::Accepted).unwrap();
+            assert!(!result.requested, "{result:?}");
+            result.refusal.unwrap()
+        };
+        let kwin = closing(json!(null));
+        assert_eq!(outcome(&kwin, "{panel}"), CloseRefusal::NotCloseable);
+        assert_eq!(outcome(&kwin, "{nope}"), CloseRefusal::NoWindow);
+        assert_eq!(kwin.scripts(), ["windows", "windows"]);
+
+        // It vanished, or changed, after it was listed.
+        let kwin = closing(json!({"found": false}));
+        assert_eq!(outcome(&kwin, WINDOW_ID), CloseRefusal::NoWindow);
+        let kwin = closing(json!({"found": true, "closeable": false}));
+        assert_eq!(outcome(&kwin, WINDOW_ID), CloseRefusal::NotCloseable);
+
+        // Only an id may name no window; any other selector has to match.
+        let error = invalid(close(&kwin, json!({"app_id": "nope"}), CloseConsent::Accepted));
+        assert_eq!(error, "No window matches {app_id='nope'}.\nList windows with window_list.");
+    }
+
+    #[test]
+    fn an_unreachable_compositor_is_reported() {
+        let call = parse_call("wayland_list", json!({}).as_object().unwrap()).unwrap();
+        let mut engine = Engine::in_live_session("unix:path=/nonexistent");
+        assert_eq!(
+            runtime(engine.execute(call, CloseConsent::NotRequired)),
+            "wayland-info failed: failed to create display: No such file or directory\n"
+        );
+    }
+
+    // ── Capture ─────────────────────────────────────────────────────────
+
+    fn screen(_: usize) -> WorkspaceTopology {
+        let output = OutputGeometry {
+            name: "Virtual-0".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 400.0,
+            scale: 1.0,
+        };
+        WorkspaceTopology::new(vec![output], None).unwrap()
+    }
+
+    /// An engine whose saved images have at most 320 pixels per edge by default.
+    fn capturing(kwin: &FakeScreen, directory: &Path) -> Engine {
+        let mut engine = Engine::new(320).unwrap();
+        engine.session = Some(Session::connect_live(
+            kwin.address().to_owned(),
+            "/nonexistent/wayland-0".to_owned(),
+            directory.to_owned(),
+            Retention::default(),
+        ));
+        engine
+    }
+
+    fn capture_option(arguments: serde_json::Value) -> Capture {
+        serde_json::from_value(arguments).unwrap()
+    }
+
+    fn screenshot(engine: &mut Engine, arguments: serde_json::Value) -> Result<Frame> {
+        let call = parse_call("screen_capture", arguments.as_object().unwrap()).unwrap();
+        match engine.execute(call, CloseConsent::NotRequired)? {
+            ToolResult::ScreenCaptureResult(result) => Ok(result.frame),
+            _ => panic!("not a capture"),
+        }
+    }
+
+    #[test]
+    fn capture_options_are_those_of_screen_capture() {
+        let kwin = FakeScreen::start(screen, |_| Shot::Workspace);
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = capturing(&kwin, directory.path());
+        let region = json!({"x": 10, "y": 20, "width": 300, "height": 200});
+        for (options, size, scale, origin) in [
+            (json!({}), (320, 200), 0.5, (0, 0)),
+            (json!({"max_edge": null}), (320, 200), 0.5, (0, 0)),
+            (json!({"max_edge": 0}), (640, 400), 1.0, (0, 0)),
+            (json!({"max_edge": 160}), (160, 100), 0.25, (0, 0)),
+            (json!({"region": region}), (300, 200), 1.0, (10, 20)),
+            (
+                json!({"region": region, "max_edge": 150, "include_cursor": true}),
+                (150, 100),
+                0.5,
+                (10, 20),
+            ),
+        ] {
+            let shot = screenshot(&mut engine, options.clone()).unwrap();
+            let mut burst = options.clone();
+            burst["delays_ms"] = json!([0]);
+            let mut warnings = Vec::new();
+            let frames = engine.capture(Some(&capture_option(burst)), &mut warnings);
+            assert_eq!((frames.len(), warnings.len()), (1, 0), "{options}");
+            let mapping = ImageMapping { scale, origin: Point { x: origin.0, y: origin.1 } };
+            for frame in [&shot, &frames[0]] {
+                assert_eq!((frame.width, frame.height), size, "{options}");
+                assert_eq!(frame.mapping, Some(mapping), "{options}");
+            }
+            assert_eq!(shot.coordinate_space, frames[0].coordinate_space);
+            assert_eq!(fs::read(&shot.path).unwrap(), fs::read(&frames[0].path).unwrap());
+            assert_eq!((shot.delay_ms, frames[0].delay_ms), (None, Some(0)));
+            let cursor = options.get("include_cursor").is_some();
+            let requests = kwin.requests();
+            assert!(requests.iter().rev().take(2).all(|r| r.include_cursor == cursor));
+        }
+    }
+
+    #[test]
+    fn a_region_outside_the_workspace_leaves_no_file() {
+        let kwin = FakeScreen::start(screen, |_| Shot::Workspace);
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = capturing(&kwin, directory.path());
+        let region = json!({"x": 640, "y": 0, "width": 10, "height": 10});
+        assert_eq!(
+            invalid(screenshot(&mut engine, json!({"region": region}))),
+            "Region (640, 0, 10x10) is outside the captured workspace (0, 0, 640x400)"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_window_capture_needs_exactly_one_window_and_no_region() {
+        let kwin = FakeKWin::start(|_| {
+            let twin = record("{k2}", json!({"resourceClass": "org.kde.kcalc", "popup": true}));
+            Answer::Report(json!([kcalc([100, 100, 400, 300], D1), twin]))
+        });
+        let refused = |arguments| invalid(screenshot(&mut connected(&kwin), arguments));
+        let region = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+        assert_eq!(
+            refused(json!({"window": {"app_id": "kcalc"}, "region": region})),
+            "Pass either window or region, not both."
+        );
+        let error = refused(json!({"window": {}}));
+        assert!(error.starts_with("window needs at least one non-empty field"), "{error}");
+        assert!(kwin.scripts().is_empty());
+
+        let error = refused(json!({"window": {"app_id": "kcalc"}}));
+        assert!(error.starts_with("2 windows match {app_id='kcalc'}: "), "{error}");
+        let error = refused(json!({"window": {"app_id": "nope"}}));
+        assert!(error.starts_with("No window matches {app_id='nope'}."), "{error}");
+        assert_eq!(kwin.scripts(), ["windows", "windows"]);
+    }
+
+    /// The action is done by then; an error would make the caller repeat it.
+    #[test]
+    fn a_failed_capture_is_a_warning_and_publishes_nothing() {
+        let kwin =
+            FakeScreen::start(screen, |n| if n == 1 { Shot::Workspace } else { Shot::Refused });
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = capturing(&kwin, directory.path());
+        let mut warnings = vec!["earlier".to_owned()];
+        let frames =
+            engine.capture(Some(&capture_option(json!({"delays_ms": [0, 1]}))), &mut warnings);
+        assert_eq!((frames.len(), warnings.len()), (0, 2));
+        assert!(
+            warnings[1].starts_with(
+                "frame capture failed after the action: Frame burst capture failed: ScreenShot2 ("
+            ),
+            "{}",
+            warnings[1]
+        );
+        assert_eq!(kwin.requests().len(), 2);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_region_of_an_unproven_mapping_is_never_a_frame() {
+        let kwin = FakeScreen::start(screen, |_| Shot::Scaled(1.5));
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = capturing(&kwin, directory.path());
+        let region = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+        let error = runtime(screenshot(&mut engine, json!({"region": region})));
+        assert!(error.contains("coordinate mapping cannot be proven"), "{error}");
+        let mut warnings = Vec::new();
+        let options = capture_option(json!({"delays_ms": [0], "region": region}));
+        assert!(engine.capture(Some(&options), &mut warnings).is_empty());
+        assert!(
+            warnings[0].starts_with(
+                "frame capture failed after the action: Cannot crop to a region: Coordinate \
+                 space: unavailable (ScreenShot2 returned 640x400 at scale 1.5"
+            ),
+            "{warnings:?}"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn no_delays_take_no_frame() {
+        let kwin = FakeScreen::start(screen, |_| Shot::Workspace);
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = capturing(&kwin, directory.path());
+        let mut warnings = Vec::new();
+        assert!(engine.capture(None, &mut warnings).is_empty());
+        let empty = capture_option(json!({"delays_ms": []}));
+        assert!(engine.capture(Some(&empty), &mut warnings).is_empty());
+        assert_eq!((warnings.len(), kwin.requests().len()), (0, 0));
+    }
+
+    #[test]
+    fn unicode_text_with_nul_is_refused_before_the_session() {
+        let arguments = json!({"text": "a\0b", "method": "unicode"});
+        assert_eq!(
+            invalid(execute("keyboard_type", arguments)),
+            "text must not contain NUL characters"
+        );
     }
 }

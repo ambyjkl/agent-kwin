@@ -1,15 +1,13 @@
-"""``kwin-mcp-smoke --live``: kwin-mcp attached to a live-desktop stand-in, for client smoke runs.
+"""``kwin-mcp-smoke.py --live``: kwin-mcp attached to a live-desktop stand-in.
 
-The e2e image's entrypoint dispatches ``/opt/kwin-mcp-venv/bin/kwin-mcp-smoke`` here
-(``docker/e2e-entrypoint.sh``). ``scripts/client_smoke.sh`` registers
-``docker run -i --rm kwin-mcp-e2e /opt/kwin-mcp-venv/bin/kwin-mcp-smoke --live`` with a
-real MCP client (QA-CLT-001/002/008), so the server must find a desktop to attach to:
+``scripts/client_smoke.sh`` registers this script, in a container of the Debian test image, with
+a real MCP client (QA-CLT-001/002/008), so the server must find a desktop to attach to:
 
-1. ``live_kwin()`` from ``tests/e2e/session_harness.py``: a test-owned
+1. ``live_kwin()`` from ``tests/support/session_harness.py``: a test-owned
    ``kwin_wayland --virtual`` (1280x800) with its own session and AT-SPI buses;
 2. a tiny D-Bus service ``org.kwinmcp.Smoke`` (``/org/kwinmcp/Smoke``,
    ``Add(ii) -> i``) on that bus, the target of the ``dbus_call`` smoke arm;
-3. ``window_zoo`` (``tests/e2e/window_zoo.py``) with its main window ``Zoo`` and the
+3. ``window_zoo`` (``tests/support/window_zoo.py``) with its main window ``Zoo`` and the
    ``Zoo Utility`` window the live ``window_close`` arm closes.
 
 Then ``kwin-mcp`` runs with every argument after ``--live`` (e.g.
@@ -34,13 +32,13 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from types import FrameType
 
-TESTS_DIR: Final = Path(os.environ.get("KWIN_MCP_SMOKE_TESTS", "/app/tests")) / "e2e"
+TESTS_DIR: Final = Path(os.environ.get("KWIN_MCP_SMOKE_TESTS", "/app/tests")) / "support"
 KWIN_MCP: Final = Path(sys.executable).with_name("kwin-mcp")
 SERVICE_NAME: Final = "org.kwinmcp.Smoke"
 SERVICE_PATH: Final = "/org/kwinmcp/Smoke"
 SERVICE_FLAG: Final = "--dbus-service"
 READY_TIMEOUT_S: Final = 15.0
-USAGE: Final = "usage: kwin-mcp-smoke --live [kwin-mcp flags...]"
+USAGE: Final = "usage: kwin-mcp-smoke.py --live [kwin-mcp flags...]"
 
 
 def _log(message: str) -> None:

@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 # A new commit on a pull request cancels the run of the older one. Every other
 # run, such as a release, has a group of its own, so it is never cancelled.
 concurrency:
@@ -36,8 +39,64 @@ jobs:
       - run: uv sync --locked --no-install-project
       - run: uv run --no-sync ty check tests
 
+  # The unit tests. Some start a private dbus-daemon or compile keymaps with libxkbcommon.
+  rust:
+    name: Rust (${{ matrix.check }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: test
+            command: cargo test --locked
+          # Also compiles with the oldest Rust version that Cargo.toml promises.
+          - check: lint
+            command: >-
+              cargo fmt --check &&
+              cargo clippy --locked --all-targets --all-features -- -D warnings &&
+              minimum=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml) &&
+              rustup toolchain install "$minimum" --profile minimal &&
+              cargo "+$minimum" check --locked --all-features
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    # Keep this image in sync with docker/e2e.Dockerfile.
+    container: rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
+    defaults:
+      run:
+        working-directory: crates/agent-kwin
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dbus-daemon libxkbcommon0
+          rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: crates/agent-kwin
+          key: ${{ matrix.check }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ${{ matrix.command }}
+
+  # The program against scripted peers and the KWin of one distribution.
+  integration:
+    name: Integration (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/2", "2/2"]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/docker-tests
+        with:
+          distro: debian
+          arguments: --profile=dev tests/integration -m "not slow" --part=${{ matrix.part }}
+          artifact: integration-${{ strategy.job-index }}
+
   wheel:
-    name: wheel (${{ matrix.arch }})
+    name: Wheels (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -50,79 +109,53 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      # The stage that builds the wheel of the E2E images.
-      - run: |
-          docker build --file docker/e2e.Dockerfile --target wheel \
-            --output type=local,dest=dist .
+      # Only a release needs optimized programs. The nightly tests use them too.
+      - run: >-
+          docker build --file docker/e2e.Dockerfile --target wheel
+          --build-arg PROFILE=${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'dev' }}
+          --cache-from type=registry,ref=ghcr.io/${{ github.repository }}/test-cache:program-${{ runner.arch }}
+          --output type=local,dest=dist .
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uvx twine check dist/*
+      - run: python3 scripts/check_wheel.py dist/*.whl
+      # QA-PKG-003: the wheel run the way users run it serves the 1.0 listing.
+      - run: python3 scripts/check_uvx_listing.py dist/kwin_mcp-*.whl
+      - run: python3 scripts/check_uvx_listing.py dist/agent_kwin-*.whl
+      - run: python3 scripts/release_archives.py release dist/agent_kwin-*.whl
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.arch }}
           path: dist/*.whl
           if-no-files-found: error
 
-  # KWin-free tests: the published tool listing, flags, consent flow, repository gates.
-  # The Docker E2E shards also collect tests/unit inside each distro image.
-  unit:
-    needs: wheel
+  # Also builds wheels from the source distributions, as pip does on a platform without a wheel.
+  # One of them is the installed package of the unit tests, which need no desktop. `wheel` checks
+  # the published wheels.
+  sdist:
+    name: Source distributions and unit tests
     runs-on: ubuntu-26.04
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/crates/agent-kwin/target
+      MATURIN_PEP517_ARGS: --profile dev
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libdbus-1-dev pkg-config
-      - uses: actions/download-artifact@v8
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
-          name: wheel-amd64
-          path: dist/
-      - run: uv sync --locked --no-install-project
-      - run: uv pip install --no-deps dist/kwin_mcp-*.whl
-      - run: >-
-          uv run --no-sync pytest tests/unit -q
-          --junitxml=artifacts/unit/junit.xml
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: unit
-          path: artifacts/unit/
-          if-no-files-found: warn
-
-  build:
-    needs: wheel
-    # A required check: a skipped job would count as passed.
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-26.04
-    steps:
-      - run: test "${{ needs.wheel.result }}" = success
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+          workspaces: crates/agent-kwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: uv lock --check
       - run: python3 scripts/third_party_licenses.py --check
-      # Also builds a wheel from the sdist, as pip does on a platform without one.
       - run: uv build --out-dir sdist
       - run: uv build packaging/agent-kwin --out-dir sdist
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: wheel-*
-          merge-multiple: true
-          path: dist/
-      - run: cp sdist/*.tar.gz dist/
-      - run: uvx twine check dist/*
-      - run: python3 scripts/check_wheel.py dist/*.whl
-      # QA-PKG-003: the wheel run the way users run it serves the 1.0 listing.
-      - run: python3 scripts/check_uvx_listing.py dist/kwin_mcp-*x86_64.whl
-      - run: python3 scripts/check_uvx_listing.py dist/agent_kwin-*x86_64.whl
-      - run: python3 scripts/release_archives.py release dist/agent_kwin-*.whl
+      - run: uvx twine check sdist/*.tar.gz
+      - run: uv sync --locked --only-group test
+      - run: uv pip install --no-deps sdist/kwin_mcp-*.whl
+      - run: uv run --no-sync pytest tests/unit -q
       - uses: actions/upload-artifact@v7
         with:
-          name: release
-          path: release/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dist
-          path: dist/
+          name: sdist
+          path: sdist/*.tar.gz
           if-no-files-found: error
 
   opencode-plugin:
@@ -163,9 +196,20 @@ jobs:
         working-directory: integrations/opencode/plugin
         run: node test/opencode-smoke.mjs "$PACKED_ARTIFACT"
 
+  # A required check, which stands for the jobs above that are not. A skipped job would count as
+  # passed. `opencode-plugin` is not among them, because it depends on downloads of OpenCode.
+  build:
+    needs: [rust, integration, wheel, sdist]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    steps:
+      - run: jq --exit-status 'all(.[]; .result == "success")' <<< "$JOBS"
+        env:
+          JOBS: ${{ toJSON(needs) }}
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, type-check, build, unit]
+    needs: [lint, type-check, build]
     runs-on: ubuntu-26.04
     environment: pypi
     permissions:
@@ -173,7 +217,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: dist
+          pattern: "{wheel-*,sdist}"
+          merge-multiple: true
           path: dist/
       - uses: pypa/gh-action-pypi-publish@v1.14.3
 
@@ -185,10 +230,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: release
-          path: release/
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist/
+      - run: python3 scripts/release_archives.py release dist/agent_kwin-*.whl
       - run: >-
           gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY"
           --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "Release notes pending."
