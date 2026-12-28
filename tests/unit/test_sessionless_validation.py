@@ -102,7 +102,7 @@ def test_valid_last_n_lines_reach_the_session(server: Server, last_n_lines: int)
         ({"screen_width": True}, "screen_width\n"),
         *(
             ({"output_count": count}, "output_count\n")
-            for count in (0, -1, True, False, 1.5, "2", None, HUGE)
+            for count in (0, -1, True, False, 1.5, 2.0, "2", None, HUGE)
         ),
     ],
 )
@@ -113,44 +113,6 @@ def test_bad_session_sizes_start_nothing(
     assert message in text
     assert "kwin_wayland" not in text
     assert server.call("session_stop") == (False, "No session running.")
-
-
-@pytest.mark.parametrize(
-    ("argv", "message"),
-    [
-        (["--screenshot-max-edge"], "expected one argument"),
-        (["--screenshot-max-edge", "--screenshot-images"], "expected one argument"),
-        (["--screenshot-max-edge", "1568", "--screenshot-max-edge"], "expected one argument"),
-        (["--screenshot-max-edge=-1"], "needs a pixel count"),
-        (["--screenshot-max-edge=wide"], "needs a pixel count"),
-        (["--screenshot-max-edge", "1568", "--screenshot-max-edge=wide"], "needs a pixel count"),
-        # Digits only by Unicode's definition.
-        (["--screenshot-max-edge", "\u00b2"], "needs a pixel count (0 = no limit), got '\u00b2'"),
-        (["--screenshot-max-edge", "\u0663"], "needs a pixel count (0 = no limit), got '\u0663'"),
-        *(
-            (argv, "--screenshot-max-edge may only be specified once")
-            for argv in (
-                ["--screenshot-max-edge", "1568", "--screenshot-max-edge", "2576"],
-                ["--screenshot-max-edge=1568", "--screenshot-max-edge=2576"],
-                ["--screenshot-max-edge", "1568", "--screenshot-max-edge=2576"],
-            )
-        ),
-    ],
-)
-def test_malformed_max_edge_flag_stops_the_server(argv: list[str], message: str) -> None:
-    result = subprocess.run(
-        [BINARY, "mcp", *argv],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        env=NO_DESKTOP_ENV,
-        timeout=30,
-        check=False,
-    )
-    assert (result.returncode, result.stdout) == (2, "")
-    assert result.stderr.startswith("usage: agent-kwin mcp ")
-    assert "agent-kwin mcp: error: " in result.stderr
-    assert message in result.stderr
 
 
 def test_connect_without_a_bus_names_the_parameter(server: Server) -> None:

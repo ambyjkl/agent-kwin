@@ -45,7 +45,7 @@ uvx maturin build --release    # wheel in crates/agent-kwin/target/wheels/
 
 The project includes two consistency checkers that run in CI on pull requests:
 
-1. **`scripts/check_docs_seo.py`** — validates SEO keywords, canonical tool counts (29), and plugin manifest keyword alignment across `README.md`, `CLAUDE.md`, `ROADMAP.md`, `CONTRIBUTING.md`, `pyproject.toml`, and `integrations/*`, and verifies that the Claude Code source `SKILL.md` and the OpenCode plugin's bundled `SKILL.md` remain byte-identical.
+1. **`scripts/check_docs_seo.py`** — validates SEO keywords, canonical tool counts (29), and plugin manifest keyword alignment across `README.md`, `CLAUDE.md`, `ROADMAP.md`, `CONTRIBUTING.md`, `pyproject.toml`, and `integrations/*`.
 2. **`scripts/sync_plugin_version.py --check`** — verifies that `pyproject.toml [project].version` matches the version recorded in every plugin manifest, and that the OpenCode plugin's bundled `SKILL.md` mirrors the Claude Code source. Without `--check`, the script *writes* the synced state.
 
 Invoke locally:
@@ -145,7 +145,7 @@ scripts/run_docker_tests.py
 
 The second command runs `tests/e2e` on Debian. Add `--distro fedora`, `--distro opensuse` or `--distro archlinux` when a change touches what a distribution provides. Any other argument goes to pytest. While you work on tests, `--no-build --live` runs the ones of the working tree in the image built last.
 
-A failure prints the log of its container. All logs, `junit.xml`, `environment.json` and the screenshots of the visual tests are in the directory that the last line names.
+A failure prints the log of its container. All logs, `junit.xml` and `environment.json` are in the directory that the last line names.
 
 The expected values come from oracles in `tests/support` that do not use the program: `kwin_oracle.py` reads KWin through its own scripts, `atspi_oracle.py` reads AT-SPI2, and the probe applications record the events they receive.
 
@@ -188,11 +188,10 @@ crates/agent-kwin/               # The program: MCP server, one-shot commands, R
 docker/
   +-- e2e.Dockerfile             # Test images of all distributions, and the wheels
   +-- e2e-environment.py         # Prints what an image contains, for environment.json
-  +-- kwin-mcp-smoke.py          # A live-desktop stand-in for scripts/client_smoke.sh
   +-- README.md                  # Image stages, devices and CI workflows
 scripts/
   +-- run_docker_tests.py        # Builds a test image and shares the tests among containers
-  +-- check_docs_seo.py          # Documentation/SEO consistency checker (tool count, keywords, SKILL mirror)
+  +-- check_docs_seo.py          # Documentation/SEO consistency checker (tool count, keywords)
   +-- check_wheel.py             # Built-wheel gate: file list, version, platform, and description
   +-- check_uvx_listing.py       # Runs a built wheel through uvx and checks its tool listing
   +-- render_tool_surface.py     # Generates before/after MCP tool-surface grid (HTML, Markdown, JSON)

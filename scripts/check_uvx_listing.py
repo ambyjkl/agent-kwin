@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that ``uvx --from <wheel> kwin-mcp`` serves the 1.0 tool listing (QA-PKG-003).
+"""Check that ``uvx --from <wheel> kwin-mcp`` serves all tools.
 
 A wheel of agent-kwin is run as ``agent-kwin mcp``.
 
@@ -7,9 +7,9 @@ Usage: ``python3 scripts/check_uvx_listing.py WHEEL``
 
 Runs the wheel the way users run kwin-mcp (``uvx``), speaks plain newline-delimited
 JSON-RPC on its stdio, and checks the ``tools/list`` answer: exactly the 29 tool
-names of ``tests/support/tool_surface.py`` and the model-visible listing within the token
-budget (``tests/unit/test_schema_budget.py``'s chars/4 rule). Standard library only;
-exits 1 with the reasons when a check fails.
+names of ``tests/support/tool_surface.py``, and a listing that costs a model no more than
+the token budget (characters / 4). Standard library only; exits 1 with the reasons when a
+check fails.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOL_SURFACE = REPO_ROOT / "tests" / "support" / "tool_surface.py"
 BUDGET_TOKENS = 9_510
-# The keys a client passes to the model (tests/unit/test_schema_budget.py's V1 view).
+# The keys a client passes to the model.
 MODEL_VISIBLE_KEYS = ("name", "title", "description", "inputSchema", "annotations")
 PROTOCOL_VERSION = "2025-11-25"
 TIMEOUT_S = 300.0
