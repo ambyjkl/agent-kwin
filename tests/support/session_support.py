@@ -16,15 +16,13 @@ from typing import TYPE_CHECKING, NamedTuple, Self
 from _asserts import wait_until
 from host_desktop import RUNTIME
 
-from driver._binary import BINARY
-from driver.core import AutomationEngine
+from driver.core import BINARY, AutomationEngine, Json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
     import pytest
 
-    from driver.models import AppLaunchResult
 
 SERIALIZED = "serialized session_stop path (completed on the tool thread)"
 REGISTRY = "owned-process registry path (stop cancelled before it ran; owned groups terminated)"
@@ -175,15 +173,7 @@ class Server(AutomationEngine):
 
     def __init__(self, *command: str, env: dict[str, str] | None = None) -> None:
         super().__init__()
-        pipe = subprocess.PIPE
-        self.process = subprocess.Popen(
-            command or (BINARY, "mcp"), stdin=pipe, stdout=pipe, stderr=pipe, env=env
-        )
-        self._server = self.process
-        client = {"name": "session-tests", "version": "1"}
-        hello = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": client}
-        self._request("initialize", hello)
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self._start(command or (BINARY, "mcp"), stderr=subprocess.PIPE, env=env)
 
     def __enter__(self) -> Self:
         return self
@@ -196,15 +186,10 @@ class Server(AutomationEngine):
         self.process.kill()
         self.close()
 
-    def send_call(self, tool: str, **arguments: object) -> None:
-        """Call a tool without waiting for its answer."""
-        self._id += 1
-        params = {"name": tool, "arguments": arguments}
-        self._send({"jsonrpc": "2.0", "id": self._id, "method": "tools/call", "params": params})
-
-    def send_long_call(self) -> None:
+    def submit_long_call(self) -> None:
         """Keep the server busy with a call that no exit interrupts."""
-        self.send_call("pointer_move", target={"x": 9, "y": 9}, capture={"delays_ms": [40000]})
+        waits = {"target": {"x": 9, "y": 9}, "capture": {"delays_ms": [40000]}}
+        self.submit_call("pointer_move", waits)
         # Nothing outside shows that the call runs; one that waits in the queue is dropped.
         time.sleep(0.3)
 
@@ -232,7 +217,7 @@ def run_cli(
     )
 
 
-def exit_code(engine: AutomationEngine, app: AppLaunchResult) -> int | None:
+def exit_code(engine: AutomationEngine, app: Json) -> int | None:
     """The exit code of a launched app, once it ended."""
 
     def entry():
@@ -242,19 +227,12 @@ def exit_code(engine: AutomationEngine, app: AppLaunchResult) -> int | None:
     return entry().exit_code
 
 
-def app_output(
-    engine: AutomationEngine, command: str, env: dict[str, str] | None = None
-) -> list[str]:
-    """Everything that ``command`` printed in the session."""
-    app = engine.app_launch(command, env=env)
-    exit_code(engine, app)
-    return engine.app_log(app.pid, last_n_lines=0).lines
-
-
-def app_env(engine: AutomationEngine, env: dict[str, str] | None = None) -> dict[str, str]:
+def app_env(engine: AutomationEngine) -> dict[str, str]:
     """The environment of an app of the session."""
+    app = engine.app_launch("env -0")
+    exit_code(engine, app)
     # NUL as the end: a value may have several lines.
-    lines = "\n".join(app_output(engine, "env -0", env))
+    lines = "\n".join(engine.app_log(app.pid, last_n_lines=0).lines)
     return dict(entry.split("=", 1) for entry in lines.split("\0") if "=" in entry)
 
 

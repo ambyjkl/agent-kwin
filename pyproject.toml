@@ -77,9 +77,7 @@ strip = true
 test = [
     "pytest>=9.2.0",
     "pytest-timeout>=2.4.0",
-    "jsonschema>=4.26",
     "mcp>=2.4.1,<3",
-    "pydantic>=2.14.4",
 ]
 dev = [
     { include-group = "test" },
@@ -136,10 +134,8 @@ include = [
     "tests/support/clock_window.py",
     "tests/support/elements_fakes.py",
     "tests/support/hostile_text.py",
-    "tests/support/input_fakes.py",
     "tests/support/interaction_probe.py",
     "tests/support/screencast_probe.py",
-    "tests/integration/test_dbus_call.py",
     "tests/support/input_support.py",
     "tests/support/transient_probe.py",
     "tests/support/window_zoo.py",

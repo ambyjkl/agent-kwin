@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 from _asserts import wait_until
-from input_fakes import VirtualKeyboardCompositor, fake_kwin
 from media_support import (
     HINT_MIME,
     TRANSIENT_MIMES,
@@ -40,9 +39,7 @@ from probe_session import KEY_KINDS, Probe, of_kind, probe_session, spawn_probe
 from session_harness import live_kwin, session_of, virtual_session
 from session_support import DIRECT_START, deny_activation, stopped
 
-from driver._binary import BINARY
-from driver.core import AutomationEngine, EngineError
-from driver.models import HeldInput
+from driver.core import BINARY, AutomationEngine, EngineError, Json
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -50,7 +47,6 @@ if TYPE_CHECKING:
 
     from session_harness import LiveKWin
 
-    from driver.models import KeyboardTypeResult
 
 PASTER = "__clipboard-paste"
 OWNER = "__clipboard-owner"
@@ -67,14 +63,14 @@ def _display(engine: AutomationEngine) -> str:
 
 
 @contextlib.contextmanager
-def _typing(engine: AutomationEngine, text: str) -> Generator[Future[KeyboardTypeResult]]:
+def _typing(engine: AutomationEngine, text: str) -> Generator[Future[Json]]:
     with ThreadPoolExecutor(max_workers=1) as pool:
         yield pool.submit(engine.keyboard_type, text, "unicode")
 
 
 def _type(engine: AutomationEngine, text: str) -> None:
     typed = engine.keyboard_type(text, method="unicode")
-    assert (typed.route, typed.chars) == ("paste:ctrl+v", len(text)), typed.render()
+    assert (typed.route, typed.chars) == ("paste:ctrl+v", len(text)), typed
 
 
 def _wait_for_offer(display: str) -> None:
@@ -399,8 +395,7 @@ class TestSharedDesktop:
     def test_a_waiting_paste_ends_with_its_request_or_its_server(
         self, live: LiveKWin, probe: Probe, other: AutomationEngine
     ) -> None:
-        assert probe.engine._server is not None and other._server is not None
-        first, second = probe.engine._server.pid, other._server
+        first, second = probe.engine.process.pid, other.process
 
         def waiting() -> bool:
             return any("-next" in name for name in _locks())
@@ -410,22 +405,10 @@ class TestSharedDesktop:
                 _wait_for_offer(live.wayland_display)
                 os.kill(first, signal.SIGSTOP)
             try:
-                # Sent by hand: a cancelled request gets no reply.
-                params = {
-                    "name": "keyboard_type",
-                    "arguments": {"text": "cancelled-é", "method": "unicode"},
-                }
-                other._send(
-                    {"jsonrpc": "2.0", "id": "gone", "method": "tools/call", "params": params}
-                )
+                typing = {"text": "cancelled-é", "method": "unicode"}
+                cancelled = {"requestId": other.submit_call("keyboard_type", typing)}
                 wait_until(waiting, "the second client to wait", 5)
-                other._send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "notifications/cancelled",
-                        "params": {"requestId": "gone"},
-                    }
-                )
+                other.send({"method": "notifications/cancelled", "params": cancelled})
                 asked = time.monotonic()
                 assert other.session_info().session is not None
                 assert time.monotonic() - asked < WAIT_TIMEOUT_S
@@ -460,34 +443,6 @@ class TestSharedDesktop:
 
 
 # ── other routes and a replaced program ───────────────────────────────────
-
-
-@pytest.mark.qa("QA-INP-039")
-@pytest.mark.qa("QA-INP-059")
-def test_unicode_through_a_virtual_keyboard(engine: AutomationEngine, tmp_path: Path) -> None:
-    """Where a compositor, unlike KWin, has a virtual keyboard, text is typed on that alone.
-
-    The route presses none of the session's keys, so a held ctrl neither matters nor changes.
-    """
-    # More distinct characters than one keymap page holds, so the keymap is replaced once.
-    text = "한글 é\tA\n" + "".join(chr(code) for code in range(0x3041, 0x3041 + 60)) + "é"
-    compositor = VirtualKeyboardCompositor(tmp_path / "wayland")
-    try:
-        with fake_kwin(compositor.display) as kwin:
-            engine.session_connect(
-                dbus_address=kwin.dbus_address, wayland_display=compositor.display
-            )
-            engine.keyboard_hold("press", "ctrl")
-            kwin.forget()
-            typed = engine.keyboard_type(text, method="unicode")
-            assert (typed.route, typed.chars) == ("wtype", len(text))
-            assert typed.held == HeldInput(keys=["ctrl"])
-            assert compositor.typed == text
-            assert kwin.events() == []
-            engine.keyboard_hold("release", "ctrl")
-            engine.session_stop()
-    finally:
-        compositor.close()
 
 
 def test_a_running_server_survives_an_upgrade_of_its_file(
